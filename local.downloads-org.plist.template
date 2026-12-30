@@ -6,18 +6,14 @@
 	<string>local.downloads-org</string>
 
 	<key>ProgramArguments</key>
-	<array>
-		<string>__BIN__</string>
-	</array>
+	<array/>
 
 	<key>EnvironmentVariables</key>
 	<dict/>
 
 	<!-- 下载目录内容变化时触发 -->
 	<key>WatchPaths</key>
-	<array>
-		<string>__DL__</string>
-	</array>
+	<array/>
 
 	<!-- 兜底：每 15 分钟再扫一次，处理“下载完成后目录没再变动”的情况 -->
 	<key>StartInterval</key>

@@ -11,10 +11,12 @@ export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"
 
 # ---------------- 可调参数 ----------------
 DL="${DL_DIR:-$HOME/Downloads}"
+KEEP="$DL/Keep"
 ARCHIVE="${ARCHIVE_DIR:-$DL/_Archive}"
 LOG_DIR="$HOME/Library/Logs/downloads-org"
 LOG="${LOG_FILE:-$LOG_DIR/downloads-org.log}"
 MIN_AGE_MIN="${MIN_AGE_MIN:-60}"                     # 只处理修改时间早于 N 分钟的文件（避开正在下载的）
+STALE_ARCHIVE_DAYS="${STALE_ARCHIVE_DAYS:-90}"
 STALE_INSTALLER_DAYS="${STALE_INSTALLER_DAYS:-30}"  # dmg/pkg 超过 N 天没动过 → 移入废纸篓
 DRY_RUN="${DRY_RUN:-0}"
 MAX_LOG_BYTES=1048576
@@ -83,22 +85,42 @@ finish() {
   exit "$result"
 }
 
+mode=auto
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --cleanup|--stats|--check-config)
+      [[ "$mode" == auto ]] || die "不能同时指定多个运行模式"
+      mode="${arg#--}" ;;
+    *) die "未知参数: $arg。支持 --stats、--cleanup、--dry-run" ;;
+  esac
+done
 held_lock=""
 # 配置错误、下载目录不可用时也要限制 stderr 的增长。
-if [[ "$DRY_RUN" == 0 && "${1:-}" != --check-config ]]; then
+if [[ "$DRY_RUN" == 0 && "$mode" != check-config && "$mode" != stats ]]; then
   trap finish EXIT
 fi
 for path in "$DL" "$ARCHIVE" "$LOG"; do
   [[ "$path" == /* ]] || die "需要绝对路径: $path"
 done
-for n in "$MIN_AGE_MIN" "$STALE_INSTALLER_DAYS"; do
+for n in "$MIN_AGE_MIN" "$STALE_INSTALLER_DAYS" "$STALE_ARCHIVE_DAYS"; do
   [[ "$n" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "无效的时间参数: $n"
 done
 [[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || die "DRY_RUN 只能为 0 或 1"
 [[ -d "$DL" ]] || die "下载目录不存在: $DL"
 [[ ! "$DL" -ef "$ARCHIVE" ]] || die "归档根目录不能与下载目录相同"
+[[ "$ARCHIVE" != "$KEEP" && ! "$ARCHIVE" -ef "$KEEP" ]] || die "Keep 不能用作归档目录"
 [[ ! -L "$ARCHIVE" ]] || die "请直接指定归档目录的实际路径"
-[[ "${1:-}" != --check-config ]] || exit 0
+[[ "$mode" != check-config ]] || exit 0
+if [[ "$mode" == stats ]]; then
+  [[ -e "$ARCHIVE" ]] || { echo "归档目录尚未创建，合计 0 B"; exit 0; }
+  exec du -h -d 1 "$ARCHIVE"
+fi
+
+# 在创建锁、清理归档之前确认能列出下载目录。
+if ! find -H "$DL" -maxdepth 1 -print >/dev/null; then
+  die "无法列出 ${DL}。请检查目录权限及系统设置 → 隐私与安全性 → 文件与文件夹中 bash 的下载文件夹权限。"
+fi
 
 log() {
   if [[ "$DRY_RUN" == 1 ]]; then
@@ -119,8 +141,15 @@ if [[ "$DRY_RUN" == 0 ]]; then
   fi
   held_lock="$LOCK"
 fi
-prune_logs
+if [[ "$mode" == auto ]]; then prune_logs; fi
 if [[ "$DRY_RUN" == 0 ]]; then
+  if [[ "$mode" == auto && ! -e "$KEEP" && ! -L "$KEEP" ]]; then
+    if [[ -d "$ARCHIVE/Keep" && ! -L "$ARCHIVE/Keep" ]]; then
+      mv -n "$ARCHIVE/Keep" "$KEEP" || die "无法迁移 Keep 目录"
+    else
+      mkdir "$KEEP" || die "无法创建 Keep 目录"
+    fi
+  fi
   rotate_log "$LOG" || die "日志轮转失败: $LOG"
   : >> "$LOG" || die "无法写入日志: $LOG"
 fi
@@ -157,62 +186,132 @@ target_path() {
   done
 }
 
-move_file() {
+move_item() {
   local action="$1" file="$2" dir="$3" dest
-  [[ ! -L "$dir" ]] || return 1
+  [[ ! -L "$dir" && ! -L "$file" ]] || return 1
   target_path "$dir" "${file##*/}"
   if [[ "$DRY_RUN" == 0 ]]; then
     [[ -d "$dir" ]] || mkdir -p "$dir" || return 1
     mv -n "$file" "$dest" || return 1
-    [[ ! -e "$file" && -f "$dest" ]] || return 1
+    [[ ! -e "$file" && -e "$dest" ]] || return 1
   fi
-  log "$action: $file -> $dest"
+  log "$action: $file -> $dest${4:-}"
+}
+
+# 自定义归档目录可能位于下载目录某个子文件夹中，不能把它移入自身。
+protected_folder() {
+  local folder="$1" parent="$ARCHIVE"
+  case "${folder##*/}" in Keep|_Archive) return 0 ;; esac
+  while [[ -n "$parent" ]]; do
+    [[ "$folder" -ef "$parent" ]] && return 0
+    parent="${parent%/*}"
+  done
+  return 1
 }
 
 # 使用管道和 pipefail 同时捕获 find 和处理循环的错误。
 scan() {
-  local action="$1" root="$2" minutes="$3" file base ext dir category
-  local done_count=0 failed=0
-  local filters=(-maxdepth 1 -type f)
-  # mtime 可由下载工具保留。ctime 会随写入、重命名和归档更新。
-  if (( minutes > 0 )); then
-    filters+=(-mmin "+$minutes" -cmin "+$minutes")
-  fi
-  find -H "$root" "${filters[@]}" -print0 | {
+  local action="$1" file base ext dir category size=0 bytes=0 detail=""
+  local done_count=0 failed=0 folders=0 is_folder
+  shift
+  "$@" | {
     while IFS= read -r -d '' file; do
       base="${file##*/}"
       case "$base" in
         .*|*.download|*.crdownload|*.part|*.partial|*.tmp|*.opdownload) continue ;;
       esac
-      if [[ "$action" == trash ]]; then
-        case "$base" in *.dmg|*.pkg) ;; *) continue ;; esac
+      is_folder=0
+      size=0
+      detail=""
+      if [[ -d "$file" ]]; then
+        protected_folder "$file" && continue
+        is_folder=1
+        dir="$ARCHIVE/Folders"
+        detail=" (整个文件夹)"
+        if [[ "$action" == trash ]]; then dir="$HOME/.Trash"; fi
+      elif [[ "$action" == trash ]]; then
         dir="$HOME/.Trash"
+        if [[ -L "$file" || ! -f "$file" ]] || ! size=$(stat -f%z "$file"); then
+          log "ERROR: 无法读取文件: $file"
+          failed=$((failed+1))
+          continue
+        fi
+        detail=" ($size B)"
       else
         ext=""
         [[ "$base" == *.* ]] && ext="${base##*.}"
         category_for "$ext"
         dir="$ARCHIVE/$category"
       fi
-      if move_file "$action" "$file" "$dir"; then
+      if move_item "$action" "$file" "$dir" "$detail"; then
         done_count=$((done_count+1))
+        folders=$((folders+is_folder))
+        bytes=$((bytes+size))
       else
         log "ERROR: $action 失败: $file -> $dir"
         failed=$((failed+1))
       fi
     done
-    if (( done_count + failed > 0 || DRY_RUN )); then
-      log "$action 完成 $done_count, 失败 $failed"
+    detail=""
+    if [[ "$action" == trash ]]; then
+      detail="，普通文件合计 $bytes B，文件夹 $folders 个（不计内部大小）"
+    fi
+    if (( done_count + failed > 0 || DRY_RUN )) || [[ "$mode" == cleanup ]]; then
+      log "$action 完成 $done_count, 失败 $failed$detail"
+      if [[ "$mode" == cleanup && "$DRY_RUN" == 0 ]]; then
+        echo "移入废纸篓 $done_count 项${detail}，失败 $failed"
+      fi
     fi
     (( failed == 0 ))
   }
 }
 
-# 先清理已有归档，保证本轮新归档的文件不会被立即清理。
+downloads() {
+  local filters=(-mindepth 1 -maxdepth 1 '(' -type f -o -type d ')')
+  # mtime 可由下载工具保留。ctime 会随写入、重命名和归档更新。
+  if (( MIN_AGE_MIN > 0 )); then
+    filters+=(-mmin "+$MIN_AGE_MIN" -cmin "+$MIN_AGE_MIN")
+  fi
+  find -H "$DL" "${filters[@]}" -print0
+}
+
+expired_items() {
+  local entry name dir
+  local roots=() filters=(-mindepth 1 -maxdepth 1) installer=()
+  # 仅筛选 Folders 的直接子目录。内部文件不参与分类或安装包清理。
+  if (( STALE_ARCHIVE_DAYS > 0 )); then
+    filters+=(-mmin "+$((STALE_ARCHIVE_DAYS*1440))" -cmin "+$((STALE_ARCHIVE_DAYS*1440))")
+  fi
+  dir="$ARCHIVE/Folders"
+  if (( STALE_ARCHIVE_DAYS < 9999 )) && [[ -d "$dir" && ! -L "$dir" && ! "$dir" -ef "$DL" && ! "$dir" -ef "$KEEP" ]]; then
+    find "$dir" "${filters[@]}" -type d -print0 || return 1
+  fi
+  for entry in "${RULES[@]}" Other; do
+    name="${entry%%:*}"
+    case "$name" in Keep|Folders) continue ;; ''|.|..|*/*) die "分类目录无效: $name" ;; esac
+    dir="$ARCHIVE/$name"
+    [[ -d "$dir" && ! -L "$dir" ]] || continue
+    [[ ! "$dir" -ef "$DL" && ! "$dir" -ef "$KEEP" && ! "$dir" -ef "$ARCHIVE/Keep" ]] || continue
+    roots+=("$dir")
+  done
+  (( ${#roots[@]} > 0 )) || return 0
+  # 两种期限独立判断，关闭安装包清理后也不能落入普通文件规则。
+  if (( STALE_ARCHIVE_DAYS < 9999 )); then
+    find "${roots[@]}" "${filters[@]}" -type f ! '(' -iname '*.pkg' -o -iname '*.dmg' ')' -print0 || return 1
+  fi
+  if (( STALE_INSTALLER_DAYS < 9999 )); then
+    installer=('(' -iname '*.pkg' -o -iname '*.dmg' ')')
+    if (( STALE_INSTALLER_DAYS > 0 )); then
+      installer+=(-mmin "+$((STALE_INSTALLER_DAYS*1440))" -cmin "+$((STALE_INSTALLER_DAYS*1440))")
+    fi
+    find "${roots[@]}" -maxdepth 1 -type f "${installer[@]}" -print0 || return 1
+  fi
+}
+
+# 清理先于归档，避免同一轮内清理刚移动的文件。
 status=0
-installers="$ARCHIVE/Installers"
-if (( STALE_INSTALLER_DAYS < 9999 )) && [[ -d "$installers" ]]; then
-  [[ ! -L "$installers" && ! "$installers" -ef "$DL" ]] || die "安装包目录无效"
-  scan trash "$installers" "$((STALE_INSTALLER_DAYS * 1440))" || status=1
+scan trash expired_items || status=1
+if [[ "$mode" == auto ]]; then
+  scan move downloads || status=1
 fi
-scan move "$DL" "$MIN_AGE_MIN" || status=1
 exit "$status"

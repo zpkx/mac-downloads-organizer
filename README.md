@@ -94,5 +94,3 @@ launchctl bootout gui/$(id -u)/local.downloads-org
 rm -f ~/Library/LaunchAgents/local.downloads-org.plist
 rm -rf "$HOME/Library/Application Support/downloads-org"
 ```
-
-> （注：部分内容由豆包 AI 生成）

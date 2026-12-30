@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.downloads-org</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>__BIN__</string>
+	</array>
+
+	<key>EnvironmentVariables</key>
+	<dict/>
+
+	<!-- 下载目录内容变化时触发 -->
+	<key>WatchPaths</key>
+	<array>
+		<string>__DL__</string>
+	</array>
+
+	<!-- 兜底：每 15 分钟再扫一次，处理“下载完成后目录没再变动”的情况 -->
+	<key>StartInterval</key>
+	<integer>900</integer>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<key>Nice</key>
+	<integer>10</integer>
+
+	<key>LowPriorityIO</key>
+	<true/>
+
+	<key>StandardOutPath</key>
+	<string>__OUTLOG__</string>
+
+	<key>StandardErrorPath</key>
+	<string>__ERRLOG__</string>
+</dict>
+</plist>
